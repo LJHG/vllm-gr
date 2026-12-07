@@ -72,7 +72,7 @@ class BeamVllmEngineServicer(VllmEngineServicer):
             tokens = np.asarray(tokenized.input_ids, dtype=np.int64)
         return tokens
 
-    def build_batch(self, messages):
+    def build_batch(self, messages, *, allow_text=False):
         if not messages:
             raise ValueError("requests must not be empty")
         config = getattr(self.engine, "vllm_config", None)
@@ -86,7 +86,9 @@ class BeamVllmEngineServicer(VllmEngineServicer):
         for index, message in enumerate(messages):
             if not message.HasField("beam_search"):
                 raise ValueError("GenerateBatch requires explicit beam_search on every member")
-            if message.WhichOneof("input") != "tokenized":
+            input_kind = message.WhichOneof("input")
+            is_text = allow_text and input_kind == "text"
+            if input_kind != "tokenized" and not is_text:
                 raise ValueError("GR beam requires tokenized input")
             if message.stream:
                 raise ValueError("incremental stream=true is not supported by terminal GR sessions")
@@ -149,8 +151,15 @@ class BeamVllmEngineServicer(VllmEngineServicer):
             if params_key is not None and key != params_key:
                 raise ValueError("members of one GR batch must have identical beam/output options")
             params_key = key
-            tokens = self.decode_tokens(message.tokenized)
             tokenizer = self.engine.input_processor.tokenizer
+            if is_text:
+                if tokenizer is None or not message.text:
+                    raise ValueError("text input requires a tokenizer and a nonempty prompt")
+                tokens = np.asarray(
+                    tokenizer.encode(message.text, add_special_tokens=False), dtype=np.int64
+                )
+            else:
+                tokens = self.decode_tokens(message.tokenized)
             if source.HasField("truncate_prompt_tokens"):
                 length = source.truncate_prompt_tokens
                 if length == -1:
@@ -303,11 +312,39 @@ class BeamVllmEngineServicer(VllmEngineServicer):
                         complete.matched_token_id = sequence.stop_token_id
         return response
 
+    def decode_beam_texts(self, response, request):
+        tokenizer = self.engine.input_processor.tokenizer
+        for item, source in zip(response.items, request.items, strict=True):
+            beams = item.beams
+            tokens = beams.output_ids
+            skip_special_tokens = source.request.sampling_params.skip_special_tokens
+            beams.texts.extend(
+                tokenizer.decode(tokens[start:end], skip_special_tokens=skip_special_tokens)
+                for start, end in itertools.pairwise(beams.output_offsets)
+            )
+
     async def _execute(
-        self, messages, context, response_batch_id="", *, compact=True, binary=False
+        self,
+        messages,
+        context,
+        response_batch_id="",
+        *,
+        compact=True,
+        binary=False,
+        allow_text=False,
+        text_output=False,
     ):
         try:
-            request, identities = self.build_batch(messages)
+            if text_output and binary:
+                raise ValueError("text_beam_output and binary_beam_output are mutually exclusive")
+            if text_output and self.engine.input_processor.tokenizer is None:
+                raise ValueError("text_beam_output requires a tokenizer")
+            if allow_text and any(message.WhichOneof("input") == "text" for message in messages):
+                request, identities = await asyncio.to_thread(
+                    self.build_batch, messages, allow_text=True
+                )
+            else:
+                request, identities = self.build_batch(messages)
             if any(identity in self._beam_tasks for identity in identities):
                 raise ValueError("request_id already has an active beam session")
         except (VLLMValidationError, ValueError, TypeError) as exc:
@@ -334,9 +371,12 @@ class BeamVllmEngineServicer(VllmEngineServicer):
                     else grpc.StatusCode.INTERNAL
                 )
                 await context.abort(status, result.failure.message)
-            return self.build_response(
+            response = self.build_response(
                 request, identities, result, response_batch_id, compact=compact, binary=binary
             )
+            if text_output:
+                await asyncio.to_thread(self.decode_beam_texts, response, request)
+            return response
         except asyncio.CancelledError:
             await context.abort(grpc.StatusCode.CANCELLED, "GR beam session cancelled")
             raise
@@ -360,7 +400,12 @@ class BeamVllmEngineServicer(VllmEngineServicer):
 
     async def GenerateBatch(self, request, context):
         return await self._execute(
-            request.requests, context, request.batch_id, binary=request.binary_beam_output
+            request.requests,
+            context,
+            request.batch_id,
+            binary=request.binary_beam_output,
+            allow_text=True,
+            text_output=request.text_beam_output,
         )
 
     async def Embed(self, request, context):

@@ -1,8 +1,8 @@
 # gRPC API
 
-The experimental GR gRPC service accepts token IDs and returns ranked Beam
-candidates grouped by input. To send text, use
-[`POST /v1/completions`](completions.md).
+The experimental GR gRPC service returns ranked Beam candidates grouped by
+input. `GenerateBatch` accepts token IDs or text prompts and can optionally
+include decoded candidate text.
 
 <a id="usage-and-tests"></a>
 
@@ -30,7 +30,7 @@ for catalog verification. The wire formats are defined below.
 | RPC | Use |
 | --- | --- |
 | `Generate` | Submit one tokenized request. |
-| `GenerateBatch` | Submit multiple inputs with shared Beam and output options. Each input can select its own `trie_id`. |
+| `GenerateBatch` | Submit tokenized or text prompts with shared Beam and output options. Each input can select its own `trie_id`. |
 | `Abort` | Cancel an in-flight request. Aborting a member cancels its entire Beam batch. |
 | `HealthCheck`, `GetModelInfo`, `GetServerInfo` | Inspect the running service. |
 
@@ -50,6 +50,19 @@ can select different Tries. A single-Trie or unconstrained deployment accepts
 only ID 0. See [constraint tables](../configuration/constraint_tables.md).
 The [service schema](../../vllm_gr/entrypoints/grpc/proto/vllm_engine.proto)
 defines field types and optional metadata.
+
+## Text prompts and decoded results
+
+Set `GenerateRequest.text` instead of `tokenized` to send a text prompt to
+`GenerateBatch`. The server encodes it with the loaded model tokenizer without
+adding special tokens. Include any model-specific markers in the prompt.
+
+Set `BatchGenerateRequest.text_beam_output` to include one decoded candidate
+string per Beam in `item.beams.texts`. The strings follow the same order as the
+token IDs and scores. Text output works with either input format and is
+mutually exclusive with `binary_beam_output`. Special tokens are retained
+unless `sampling_params.skip_special_tokens` is set. Text input and output both
+require a loaded tokenizer.
 
 ## Binary Beam results
 

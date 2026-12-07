@@ -370,6 +370,8 @@ message BatchGenerateRequest {
   // Opt in to binary_beams for complete, equal-length Beam sequences.
   // Other results retain the ordinary beams representation.
   bool binary_beam_output = 3;
+  // Include decoded candidate text in beams. Mutually exclusive with binary_beam_output.
+  bool text_beam_output = 4;
 }
 message BatchGenerateItem {
   string request_id = 1;
@@ -401,6 +403,7 @@ message BeamBatchOutput {
   repeated uint32 parent_beam_indices = 7;
   repeated uint32 parent_offsets = 8;
   repeated int64 stop_token_ids = 9; // -1 means absent.
+  repeated string texts = 10; // One decoded string per candidate, when requested.
 }
 message BatchGenerateResponse {
   string batch_id = 1;

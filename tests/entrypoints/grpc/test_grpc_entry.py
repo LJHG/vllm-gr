@@ -450,6 +450,67 @@ def _install_columns_wait(backend: SimpleNamespace) -> None:
 
 
 @pytest.mark.l2  # type: ignore[misc]
+def test_text_input_and_output_are_independent_over_grpc() -> None:
+    async def run() -> None:
+        async with connection() as (stub, backend, submitted, servicer):
+            _install_columns_wait(backend)
+            tokenizer = backend.input_processor.tokenizer
+            tokenizer.encode = Mock(return_value=[2, 5, 7])
+            tokenizer.decode = Mock(side_effect=lambda ids, **kwargs: "-".join(map(str, ids)))
+            text = message(0)
+            text.text = "prompt"
+            tokenized = message(1)
+            tokenized.sampling_params.skip_special_tokens = True
+
+            response = await stub.GenerateBatch(
+                pb.BatchGenerateRequest(requests=[text, tokenized], text_beam_output=True),
+                timeout=5,
+            )
+            tokenizer.encode.assert_called_once_with("prompt", add_special_tokens=False)
+            assert [item.request.prompt_token_ids.tolist() for item in submitted[0].items] == [
+                [2, 5, 7],
+                [1, 4, 3],
+            ]
+            for item in response.items:
+                assert list(item.beams.texts) == ["0-1-2", "3-4-5"]
+                assert list(item.beams.output_ids) == [0, 1, 2, 3, 4, 5]
+                assert list(item.beams.cumulative_logprobs) == [-1.0, -2.0]
+            assert [
+                call.kwargs["skip_special_tokens"] for call in tokenizer.decode.call_args_list
+            ] == [False, False, True, True]
+
+            response = await stub.GenerateBatch(
+                pb.BatchGenerateRequest(requests=[text], binary_beam_output=True), timeout=5
+            )
+            assert response.items[0].HasField("binary_beams")
+            assert tokenizer.decode.call_count == 4
+
+    asyncio.run(run())
+
+
+@pytest.mark.l2  # type: ignore[misc]
+@pytest.mark.parametrize("fault", ["empty", "no-tokenizer", "binary-and-text"])  # type: ignore[misc]
+def test_invalid_text_options_are_rejected_over_grpc(fault: str) -> None:
+    async def run() -> None:
+        async with connection() as (stub, backend, submitted, servicer):
+            member = message()
+            request = pb.BatchGenerateRequest(text_beam_output=fault != "empty")
+            if fault == "empty":
+                member.text = ""
+            elif fault == "no-tokenizer":
+                backend.input_processor.tokenizer = None
+            else:
+                request.binary_beam_output = True
+            request.requests.append(member)
+            with pytest.raises(grpc.aio.AioRpcError) as caught:
+                await stub.GenerateBatch(request, timeout=5)
+            assert caught.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+            assert not submitted
+
+    asyncio.run(run())
+
+
+@pytest.mark.l2  # type: ignore[misc]
 def test_binary_beam_output_is_opt_in_over_grpc() -> None:
     async def run() -> None:
         async with connection() as (stub, backend, submitted, servicer):
